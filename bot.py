@@ -181,11 +181,56 @@ def load_env(path=None):
     except ValueError:raise Failure('Проверь SUCCESS_TEXT') from None
     if not isinstance(success,list) or not all(isinstance(t,str) and t.strip() for t in success):
         raise Failure('SUCCESS_TEXT должен быть массивом строк')
-    return dict(site=get('SITE','https://funfernus.ru'),bridge_secret=get('BRIDGE_SECRET'),
+    return dict(oauth=get('DISCORD_CLIENT_SECRET',''),site=get('SITE','https://funfernus.ru'),bridge_secret=get('BRIDGE_SECRET'),
                 bot_token=get('BOT_TOKEN'),panel_channel_id=get('PANEL_CHANNEL_ID'),
                 rcon_host=get('RCON_HOST','127.0.0.1'),rcon_port=number('RCON_PORT','25575',1,65535),
                 rcon_password=get('RCON_PASSWORD'),success_text=success,
                 poll_seconds=number('POLL_SECONDS','5',3,3600))
+
+
+import threading
+from urllib.parse import urlencode
+
+def relay(bot):
+    cfg=bot.c.copy()
+    if len(cfg['oauth'])<16:raise Failure('DISCORD_CLIENT_SECRET')
+    cfg['bridge_secret']=hmac.new(cfg['bridge_secret'].encode(),('FF OAuth 133\n'+cfg['oauth']).encode(),'sha256').hexdigest()
+    return Bot(cfg)
+
+def post(b,action,**kw):
+    return b.call('/api/discord-relay.php',dict(action=action,**kw),bridge=True)
+
+def exchange(b,j):
+    phase='TOKEN'
+    try:
+        if j['redirect_uri']!=b.site+'/api/discord.php?action=callback':return {'error':'oauth_state'}
+        headers={'User-Agent':'DiscordBot ('+b.site+', 1.3.3)'}
+        form=urlencode(dict(client_id=j['client_id'],client_secret=b.c['oauth'],grant_type='authorization_code',code=j['code'],redirect_uri=j['redirect_uri'])).encode()
+        with b.http.open(request.Request('https://discord.com/api/oauth2/token',form,headers),timeout=14) as res:
+            tokens=json.load(res)
+        phase='PROFILE'
+        headers['Authorization']='Bearer '+tokens['access_token']
+        with b.http.open(request.Request('https://discord.com/api/v10/users/@me',headers=headers),timeout=14) as res:
+            profile=json.load(res)
+        snow(profile['id'])
+        return dict(tokens={k:tokens[k] for k in ('access_token','refresh_token','scope','expires_in','token_type') if k in tokens},identity={k:profile.get(k) for k in ('id','username','global_name','avatar','bot')})
+    except error.HTTPError as ex:return {'error':phase+'_'+str(ex.code)}
+    except Exception:return {'error':phase+'_NET'}
+
+def worker(b):
+    while True:
+        try:
+            j=post(b,'poll')['job']
+            if not j:
+                time.sleep(3)
+                continue
+            result=exchange(b,j)
+            if 'error' in result:print('OAuth:',result['error'],flush=True)
+            if not post(b,'finish',id=j['id'],ticket=j['ticket'],result=result)['ok']:print('OAuth expired',flush=True)
+            del j,result
+        except Exception as ex:
+            print('OAuth:',str(ex) if isinstance(ex,Failure) else 'NETWORK',flush=True)
+            time.sleep(10)
 
 def main():
     if '--keys' in sys.argv:
@@ -195,6 +240,20 @@ def main():
         print('Настройки загружены. Подключения не проверялись.');return
     if '--panel' in sys.argv:
         bot.message(bot.c['panel_channel_id'],'Твой путь в FunFernus','**01**   Войди через Discord.\n**02**   Расскажи о себе в анкете.\n**03**   После одобрения подтверди ник в Minecraft.','Войти в FunFernus',key='panel');return
+    if '--check-oauth' in sys.argv:
+        b=relay(bot)
+        if not post(b,'check').get('ok'):raise Failure('SITE')
+        print('SITE OK')
+        try:
+            with b.http.open(request.Request('https://discord.com/api/oauth2/token',b'grant_type=authorization_code',{'User-Agent':'DiscordBot ('+b.site+', 1.3.3)'}),timeout=12):raise Failure('Unexpected response')
+        except error.HTTPError as ex:
+            if ex.code not in (400,401):raise Failure('DISCORD_'+str(ex.code))
+        except OSError:raise Failure('DISCORD_NETWORK')
+        bot.call('/users/@me',None,'GET')
+        print('DISCORD OK')
+        return
+    if '--check' not in sys.argv and bot.c['oauth']:
+        threading.Thread(target=worker,args=(relay(bot),),daemon=True).start()
     refresh=0
     while True:
         try:
