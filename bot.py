@@ -39,12 +39,20 @@ def add(cfg,name):
             packet(conn,31,3,cfg['rcon_password'])
             response=packet(conn,32,2,'nwl add name '+name)
     except OSError: raise Failure('RCON_CONNECTION') from None
+    return confirm_nwl(cfg,name,response)
+
+def confirm_nwl(cfg,name,response):
     line=' '.join(re.sub('§.', '',response).split()).casefold()
+    if line == f'nwhitelist > player {name.casefold()} is already present in the whitelist.':
+        if cfg:print('[FF 1.3.7] NWL_ALREADY_OK', name, flush=True)
+        return {'listed':True,'name':name}
+    if re.fullmatch(r'nwhitelist\s*>\s*player '+re.escape(name.casefold())+r' is already present in the whitelist[.!]?',line):
+        return {'listed':True,'name':name}
     known=any(t and t.strip().casefold().replace('{nickname}',name.lower())==line for t in cfg.get('success_text',[]))
     ok=re.search(r'\b(successfully added|added to (?:the )?whitelist|already (?:in|on) (?:the )?whitelist|already whitelisted|успешно добавлен|добавлен в (?:белый список|вайтлист)|уже (?:в|находится в) (?:белом списке|вайтлисте))\b',line)
     negative=re.search(r'\b(not|never|failed|cannot|error|не|ошибка|невозможно|denied|unable)\b',line)
     if not known and (not ok or negative or not re.search(r'(?<!\w)'+re.escape(name.lower())+r'(?!\w)',line)):
-        print('NobleWhitelist:',repr(line[:240]),flush=True)
+        print('[FF 1.3.7] NobleWhitelist expected',repr(name),'got',repr(line[:240]),flush=True)
         raise Failure('NWL_UNCONFIRMED')
     return {'listed':True,'name':name}
 
@@ -79,7 +87,10 @@ class Bot:
                 try: time.sleep(min(120,max(1,float(ex.headers.get('Retry-After','5')))))
                 except ValueError: time.sleep(5)
             raise Failure(('SITE_' if bridge else 'DISCORD_')+str(ex.code)) from None
-        except (OSError,ValueError): raise Failure('NETWORK_OR_JSON') from None
+        except (OSError,ValueError) as exc:
+            cause=getattr(exc,'reason',exc)
+            tag='INVALID_JSON' if isinstance(exc,ValueError) else 'TIMEOUT' if isinstance(cause,TimeoutError) else 'DNS' if isinstance(cause,socket.gaierror) else 'CONNECTION'
+            raise Failure(('SITE_' if bridge else 'DISCORD_')+tag) from None
     def api(self,action,**kw):
         r=self.call('/api/discord-bridge.php',dict(action=action,**kw),bridge=True)
         if not r.get('ok'): raise Failure('SITE_RESPONSE')
@@ -233,6 +244,12 @@ def worker(b):
             time.sleep(10)
 
 def main():
+    print('[FF 1.3.7]',Path(__file__).resolve(),flush=True)
+    sample='nwhitelist > player r3xxar is already present in the whitelist.'
+    if confirm_nwl({},'R3xxar',sample)!={'listed':True,'name':'R3xxar'}:
+        raise Failure('NWL_SELFTEST_FAILED')
+    print('[FF 1.3.7] NWL_SELFTEST_OK (offline)',flush=True)
+    if '--check-nwl' in sys.argv:return
     if '--keys' in sys.argv:
         print('token_key:',secrets.token_hex(32),'\nbridge_secret:',secrets.token_hex(32));return
     bot=Bot(load_env())
